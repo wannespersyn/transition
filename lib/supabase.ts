@@ -1,0 +1,25 @@
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+
+let cachedAdmin: SupabaseClient | null = null;
+
+/**
+ * Server-only client using the service role key — bypasses RLS. Never import
+ * this from a Client Component; it must only run in route handlers/server code.
+ */
+export function getSupabaseAdmin(): SupabaseClient {
+  if (cachedAdmin) return cachedAdmin;
+
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!url || !serviceRoleKey) {
+    throw new Error(
+      "Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY env vars."
+    );
+  }
+
+  cachedAdmin = createClient(url, serviceRoleKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return cachedAdmin;
+}
