@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { parseAppleHealthExport } from "@/lib/parser";
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { withDatabaseClient } from "@/lib/db";
 import type { DailyMetricRow, WorkoutRow } from "@/lib/parser";
 
 export const runtime = "nodejs";
@@ -31,42 +31,36 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const supabase = getSupabaseAdmin();
+  try {
+    await withDatabaseClient(async (client) => {
+      await client.query("BEGIN");
 
-  // Full replace, per build plan §3: every export is a complete history
-  // snapshot, so each upload replaces the dataset rather than merging it.
-  const { error: deleteMetricsError } = await supabase
-    .from("daily_metrics")
-    .delete()
-    .gte("date", "0001-01-01");
-  if (deleteMetricsError) {
-    return fail("Failed to clear daily_metrics", deleteMetricsError);
-  }
+      try {
+        // Full replace, per build plan §3: every export is a complete history
+        // snapshot, so each upload replaces the dataset rather than merging it.
+        await client.query("TRUNCATE TABLE daily_metrics, workouts, imports RESTART IDENTITY");
 
-  const { error: deleteWorkoutsError } = await supabase
-    .from("workouts")
-    .delete()
-    .gte("id", 0);
-  if (deleteWorkoutsError) {
-    return fail("Failed to clear workouts", deleteWorkoutsError);
-  }
+        for (const batch of chunk(result.dailyMetrics, INSERT_BATCH_SIZE)) {
+          await insertDailyMetrics(client, batch);
+        }
 
-  for (const batch of chunk(result.dailyMetrics, INSERT_BATCH_SIZE)) {
-    const { error } = await supabase.from("daily_metrics").insert(batch);
-    if (error) return fail("Failed to insert daily_metrics", error);
-  }
+        for (const batch of chunk(result.workouts, INSERT_BATCH_SIZE)) {
+          await insertWorkouts(client, batch);
+        }
 
-  for (const batch of chunk(result.workouts, INSERT_BATCH_SIZE)) {
-    const { error } = await supabase.from("workouts").insert(batch);
-    if (error) return fail("Failed to insert workouts", error);
-  }
+        await client.query(
+          "INSERT INTO imports (metric_rows, workout_rows) VALUES ($1, $2)",
+          [result.dailyMetrics.length, result.workouts.length]
+        );
 
-  const { error: importError } = await supabase.from("imports").insert({
-    metric_rows: result.dailyMetrics.length,
-    workout_rows: result.workouts.length,
-  });
-  if (importError) {
-    return fail("Failed to record import", importError);
+        await client.query("COMMIT");
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      }
+    });
+  } catch (error) {
+    return fail("Failed to persist import to Neon", error);
   }
 
   return NextResponse.json({
@@ -81,6 +75,49 @@ export async function POST(request: NextRequest) {
 function fail(message: string, error: unknown) {
   console.error(message, error);
   return NextResponse.json({ error: message, detail: String(error) }, { status: 500 });
+}
+
+async function insertDailyMetrics(client: { query: (text: string, values?: unknown[]) => Promise<unknown> }, batch: DailyMetricRow[]) {
+  if (batch.length === 0) return;
+
+  const values: unknown[] = [];
+  const placeholders = batch
+    .map((row, index) => {
+      const offset = index * 5;
+      values.push(row.date, row.metric, row.value, row.unit, row.source);
+      return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5})`;
+    })
+    .join(", ");
+
+  await client.query(
+    `INSERT INTO daily_metrics (date, metric, value, unit, source) VALUES ${placeholders}`,
+    values
+  );
+}
+
+async function insertWorkouts(client: { query: (text: string, values?: unknown[]) => Promise<unknown> }, batch: WorkoutRow[]) {
+  if (batch.length === 0) return;
+
+  const values: unknown[] = [];
+  const placeholders = batch
+    .map((row, index) => {
+      const offset = index * 6;
+      values.push(
+        row.activity_type,
+        row.start_date,
+        row.duration_min,
+        row.distance_km,
+        row.energy_kcal,
+        row.source
+      );
+      return `($${offset + 1}, $${offset + 2}, $${offset + 3}, $${offset + 4}, $${offset + 5}, $${offset + 6})`;
+    })
+    .join(", ");
+
+  await client.query(
+    `INSERT INTO workouts (activity_type, start_date, duration_min, distance_km, energy_kcal, source) VALUES ${placeholders}`,
+    values
+  );
 }
 
 function chunk<T extends DailyMetricRow | WorkoutRow>(items: T[], size: number): T[][] {

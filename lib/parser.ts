@@ -377,6 +377,41 @@ function finalizeWorkout(workout: CurrentWorkout): WorkoutRow {
   };
 }
 
+// --- derived metrics -----------------------------------------------------
+
+const DERIVED_SOURCE = "Derived";
+
+// Some HealthKit sources (e.g. Hume) sync body mass and body fat % but not
+// lean body mass itself, even though it's fully determined by the other
+// two. Where both exist for the same day (and no real lean-mass record was
+// already synced), fill it in rather than leaving a gap the source could
+// have closed on its own.
+function deriveLeanMass(rows: DailyMetricRow[]): DailyMetricRow[] {
+  const byDate = new Map<string, { bodyMassKg?: number; bodyFatPct?: number; hasLeanMass?: boolean }>();
+
+  for (const row of rows) {
+    if (row.metric !== "body_mass_kg" && row.metric !== "body_fat_pct" && row.metric !== "lean_mass_kg") continue;
+    const entry = byDate.get(row.date) ?? {};
+    if (row.metric === "body_mass_kg") entry.bodyMassKg = row.value;
+    else if (row.metric === "body_fat_pct") entry.bodyFatPct = row.value;
+    else entry.hasLeanMass = true;
+    byDate.set(row.date, entry);
+  }
+
+  const derived: DailyMetricRow[] = [];
+  for (const [date, entry] of byDate) {
+    if (entry.hasLeanMass || entry.bodyMassKg === undefined || entry.bodyFatPct === undefined) continue;
+    derived.push({
+      date,
+      metric: "lean_mass_kg",
+      value: round(entry.bodyMassKg * (1 - entry.bodyFatPct / 100)),
+      unit: "kg",
+      source: DERIVED_SOURCE,
+    });
+  }
+  return derived;
+}
+
 // --- main entry point ----------------------------------------------------
 
 /**
@@ -394,6 +429,12 @@ export async function parseAppleHealthExport(
   let currentWorkout: CurrentWorkout | null = null;
   let recordsSeen = 0;
   let recordsMatched = 0;
+  // Records nested inside a <Correlation> (e.g. Yazio's "food" entries,
+  // which group calories/protein/carbs/fat for one logged item) are exact
+  // re-listings of the same samples that also appear as standalone
+  // top-level <Record>s elsewhere in the export. Counting both doubles
+  // every nutrition total, so nested records are skipped entirely.
+  let insideCorrelation = false;
 
   parser.onerror = (err) => {
     throw err;
@@ -402,7 +443,10 @@ export async function parseAppleHealthExport(
   parser.onopentag = (node) => {
     const attrs = node.attributes as Record<string, string>;
 
-    if (node.name === "Record") {
+    if (node.name === "Correlation") {
+      insideCorrelation = true;
+    } else if (node.name === "Record") {
+      if (insideCorrelation) return;
       recordsSeen++;
       const type = attrs.type;
 
@@ -459,7 +503,9 @@ export async function parseAppleHealthExport(
   };
 
   parser.onclosetag = (name) => {
-    if (name === "Workout" && currentWorkout) {
+    if (name === "Correlation") {
+      insideCorrelation = false;
+    } else if (name === "Workout" && currentWorkout) {
       workouts.push(finalizeWorkout(currentWorkout));
       currentWorkout = null;
     }
@@ -479,8 +525,10 @@ export async function parseAppleHealthExport(
     reader.releaseLock();
   }
 
+  const dailyMetrics = accumulator.toRows();
+
   return {
-    dailyMetrics: accumulator.toRows(),
+    dailyMetrics: [...dailyMetrics, ...deriveLeanMass(dailyMetrics)],
     workouts,
     recordsSeen,
     recordsMatched,

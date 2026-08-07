@@ -1,5 +1,6 @@
-import { getSupabaseAdmin } from "@/lib/supabase";
+import { getDatabasePool } from "@/lib/db";
 import type { DailyMetricRow, WorkoutRow } from "@/lib/parser";
+import { applyDuplicateDecisions, type WorkoutWithDuplicateFlag } from "@/lib/workout-dedup";
 
 export interface ImportSummaryRow {
   id: number;
@@ -12,7 +13,7 @@ export interface DashboardSnapshot {
   fromDate: string;
   toDate: string;
   dailyMetrics: DailyMetricRow[];
-  workouts: WorkoutRow[];
+  workouts: WorkoutWithDuplicateFlag[];
   latestImport: ImportSummaryRow | null;
 }
 
@@ -57,66 +58,141 @@ function toNumber(value: number | string | null): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export async function getDashboardSnapshot(days = 30): Promise<DashboardSnapshot> {
-  const supabase = getSupabaseAdmin();
-  const fromDate = startDateForWindow(days);
-  const toDate = toDateString(new Date());
+export interface BodyMetricPoint {
+  date: string;
+  metric: string;
+  value: number;
+  source: string;
+}
 
-  const [metricsResult, workoutsResult, importResult] = await Promise.all([
-    supabase
-      .from("daily_metrics")
-      .select("date, metric, value, unit, source")
-      .gte("date", fromDate)
-      .order("date", { ascending: false })
-      .order("metric", { ascending: true }),
-    supabase
-      .from("workouts")
-      .select("activity_type, start_date, duration_min, distance_km, energy_kcal, source")
-      .order("start_date", { ascending: false })
-      .limit(25),
-    supabase
-      .from("imports")
-      .select("id, imported_at, metric_rows, workout_rows")
-      .order("imported_at", { ascending: false })
-      .limit(1),
+const BODY_COMPOSITION_METRICS = ["body_mass_kg", "body_fat_pct", "lean_mass_kg", "bmi"];
+
+// Body composition readings (Hume smart scale) are historically sparse —
+// as few as 10-20 readings total — so this pulls the full history by
+// metric name rather than riding along with the day-windowed snapshot
+// query, which would otherwise drag in years of dense daily metrics
+// (steps, heart rate) just to reach a handful of weigh-ins.
+export async function getBodyCompositionHistory(): Promise<BodyMetricPoint[]> {
+  const pool = getDatabasePool();
+
+  const result = await pool.query(
+    "select date::text, metric, value::text, source from daily_metrics where metric = any($1::text[]) order by date asc",
+    [BODY_COMPOSITION_METRICS]
+  );
+
+  return (result.rows as { date: string; metric: string; value: string; source: string | null }[]).map((row) => ({
+    date: row.date,
+    metric: row.metric,
+    value: toNumber(row.value) ?? 0,
+    source: row.source ?? "",
+  }));
+}
+
+const CONNECTIONS_METRICS = [
+  "sleep_hours",
+  "resting_heart_rate_bpm",
+  "calories_in_kcal",
+  "active_energy_kcal",
+  "basal_energy_kcal",
+  "body_mass_kg",
+  "protein_g",
+  "lean_mass_kg",
+];
+
+export interface ConnectionsWorkout {
+  start_date: string;
+  duration_min: number | null;
+}
+
+export interface ConnectionsHistory {
+  dailyMetrics: DailyMetricRow[];
+  workouts: ConnectionsWorkout[];
+}
+
+// Cross-category overlays (sleep vs next-day RHR, calorie balance vs
+// weight, ...) need whatever history exists for a handful of specific
+// metrics, not a day-windowed slice — same reasoning as
+// getBodyCompositionHistory. Workouts have no date filter already, so
+// they're pulled in full here too rather than riding along with the
+// snapshot's separately-limited query.
+export async function getConnectionsHistory(): Promise<ConnectionsHistory> {
+  const pool = getDatabasePool();
+
+  const [metricsResult, workoutsResult] = await Promise.all([
+    pool.query(
+      "select date::text, metric, value::text, unit, source from daily_metrics where metric = any($1::text[]) order by date asc",
+      [CONNECTIONS_METRICS]
+    ),
+    pool.query("select start_date::text, duration_min::text from workouts order by start_date asc"),
   ]);
 
-  if (metricsResult.error) {
-    throw new Error(`Failed to load daily metrics: ${metricsResult.error.message}`);
-  }
-
-  if (workoutsResult.error) {
-    throw new Error(`Failed to load workouts: ${workoutsResult.error.message}`);
-  }
-
-  if (importResult.error) {
-    throw new Error(`Failed to load imports: ${importResult.error.message}`);
-  }
-
-  const dailyMetrics = (metricsResult.data ?? []).map((row) => {
-    const metricRow = row as DailyMetricRowRecord;
+  const dailyMetrics = (metricsResult.rows as DailyMetricRowRecord[]).map((row) => {
     return {
-      date: metricRow.date,
-      metric: metricRow.metric,
-      value: toNumber(metricRow.value) ?? 0,
-      unit: metricRow.unit ?? "",
-      source: metricRow.source ?? "",
+      date: row.date,
+      metric: row.metric,
+      value: toNumber(row.value) ?? 0,
+      unit: row.unit ?? "",
+      source: row.source ?? "",
     } satisfies DailyMetricRow;
   });
 
-  const workouts = (workoutsResult.data ?? []).map((row) => {
-    const workoutRow = row as WorkoutRowRecord;
+  const workouts = (workoutsResult.rows as { start_date: string; duration_min: string | null }[]).map((row) => ({
+    start_date: row.start_date,
+    duration_min: toNumber(row.duration_min),
+  }));
+
+  return { dailyMetrics, workouts };
+}
+
+export async function getDashboardSnapshot(days = 30): Promise<DashboardSnapshot> {
+  const pool = getDatabasePool();
+  const fromDate = startDateForWindow(days);
+  const toDate = toDateString(new Date());
+
+  const [metricsResult, workoutsResult, importResult, duplicateDecisionsResult] = await Promise.all([
+    pool.query(
+      "select date::text, metric, value::text, unit, source from daily_metrics where date >= $1::date order by date desc, metric asc",
+      [fromDate]
+    ),
+    pool.query(
+      "select activity_type, start_date::text, duration_min::text, distance_km::text, energy_kcal::text, source from workouts order by start_date desc limit 1000"
+    ),
+    pool.query(
+      "select id, imported_at::text, metric_rows::text, workout_rows::text from imports order by imported_at desc limit 1"
+    ),
+    pool.query("select pair_key, decision from workout_duplicate_decisions"),
+  ]);
+
+  const dailyMetrics = (metricsResult.rows as DailyMetricRowRecord[]).map((row) => {
     return {
-      activity_type: workoutRow.activity_type,
-      start_date: workoutRow.start_date,
-      duration_min: toNumber(workoutRow.duration_min),
-      distance_km: toNumber(workoutRow.distance_km),
-      energy_kcal: toNumber(workoutRow.energy_kcal),
-      source: workoutRow.source,
+      date: row.date,
+      metric: row.metric,
+      value: toNumber(row.value) ?? 0,
+      unit: row.unit ?? "",
+      source: row.source ?? "",
+    } satisfies DailyMetricRow;
+  });
+
+  const rawWorkouts = (workoutsResult.rows as WorkoutRowRecord[]).map((row) => {
+    return {
+      activity_type: row.activity_type,
+      start_date: row.start_date,
+      duration_min: toNumber(row.duration_min),
+      distance_km: toNumber(row.distance_km),
+      energy_kcal: toNumber(row.energy_kcal),
+      source: row.source,
     } satisfies WorkoutRow;
   });
 
-  const latestImportRow = importResult.data?.[0] as ImportRowRecord | undefined;
+  const duplicateDecisions = new Map(
+    (duplicateDecisionsResult.rows as { pair_key: string; decision: "duplicate" | "distinct" }[]).map(
+      (row) => [row.pair_key, row.decision] as const
+    )
+  );
+
+  const workouts = applyDuplicateDecisions(rawWorkouts, duplicateDecisions);
+
+  const latestImportRow = importResult.rows[0] as ImportRowRecord | undefined;
 
   return {
     fromDate,

@@ -1,15 +1,24 @@
-import type { Metadata } from "next";
 import "./globals.css";
+import { Metadata } from "next";
+import AppShell from "./components/layout/AppShell";
 
 export const metadata: Metadata = {
   title: "Transition",
-  description: "Personal training and health dashboard",
+  description: "Transition app",
 };
 
-export default function RootLayout({ children }: LayoutProps<"/">) {
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
   return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}</body>
+    <html lang="en">
+      <body>
+        <AppShell>
+          {children}
+        </AppShell>
+      </body>
     </html>
   );
 }
