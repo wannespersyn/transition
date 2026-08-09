@@ -6,7 +6,7 @@ import { saveInsight } from "@/lib/insights";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const MODEL = "gemini-2.5-flash";
+const MODEL = "gemini-flash-latest";
 
 const DIGEST_SYSTEM_PROMPT = `You write a short weekly digest for a personal training & health dashboard (Transition). The user's current goal is Mallorca 312, a 312 km cycling event. You will be given the past week's metric and workout data as JSON — base the digest only on that data, never invent numbers. You signal patterns, you do not give medical advice or diagnoses. Write 2-4 short sentences: what happened this week, and any pattern worth flagging (a notable trend, an outlier, or a gap in logging). If nothing stands out, say so plainly instead of manufacturing a signal. Respond in Dutch.`;
 

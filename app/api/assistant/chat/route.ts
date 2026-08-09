@@ -6,7 +6,7 @@ import { ASSISTANT_SYSTEM_PROMPT, todayContextLine } from "@/lib/assistant-promp
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-const MODEL = "gemini-2.5-flash";
+const MODEL = "gemini-flash-latest";
 const MAX_TOOL_ITERATIONS = 5;
 
 type ChatMessage = { role: "user" | "assistant"; content: string };
